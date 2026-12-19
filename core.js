@@ -400,3 +400,22 @@ export function computeHealthTree(transactions, cashOpeningBalance = 0) {
   }
   return { boutique, uniform, staffing, cash };
 }
+// ============================================================
+// BOUTIQUE TAB — expense breakdown for one month ("YYYY-MM").
+// Direct Boutique costs at 100%, shared costs at the same 50% used
+// in lineFinancials, so the rows add up to the P&L expense figure.
+// ============================================================
+export function boutiqueExpenseBreakdown(transactions, month) {
+  const rows = {};
+  transactions
+    .filter(t => !t.is_self_transfer && t.amount < 0 && monthKey(t.date) === month)
+    .forEach(t => {
+      const shared = t.business_line === "shared";
+      if (!shared && t.business_line !== "boutique") return;
+      const category = t.category || "Uncategorized";
+      const key = `${category}|${shared ? "s" : "d"}`;
+      rows[key] = rows[key] || { category, shared, amount: 0 };
+      rows[key].amount += Math.abs(t.amount) * (shared ? 0.5 : 1);
+    });
+  return Object.values(rows).sort((a, b) => b.amount - a.amount);
+}
