@@ -77,7 +77,7 @@ const PAGES = [
   { id: "upload", label: "Statement Upload", icon: "⬆️", ready: true },
   { id: "manual", label: "Manual Entry", icon: "✍️", ready: true },
   { id: "dashboard", label: "Dashboard", icon: "🌳", ready: true },
-  { id: "boutique", label: "Boutique", icon: "🧵", ready: false },
+  { id: "boutique", label: "Boutique", icon: "🧵", ready: true },
   { id: "uniformline", label: "Uniform Orders", icon: "👔", ready: false },
   { id: "staff", label: "Staff & Tailors", icon: "👥", ready: false },
   { id: "explorer", label: "Category Explorer", icon: "🔍", ready: false },
@@ -114,6 +114,7 @@ function render() {
   if (page.id === "upload") return renderUploadPage(main);
   if (page.id === "manual") return renderManualEntryPage(main);
   if (page.id === "dashboard") return renderDashboardPage(main);
+    if (page.id === "boutique") return renderBoutiquePage(main);
 }
 
 function placeholderPage(label) {
@@ -383,6 +384,160 @@ async function saveUploadedTransactions() {
   state.exactDuplicateCount = 0;
 }
 
+// ================= BOUTIQUE =================
+const inr = (n) => "₹" + Math.round(n).toLocaleString("en-IN");
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const monthLabel = (m) => new Date(m + "-01").toLocaleString("en-IN", { month: "short", year: "numeric", timeZone: "UTC" });
+const marginText = (r) => (r.revenue > 0 ? r.marginPct.toFixed(1) + "%" : "No sales");
+
+function boutiqueChart(rows) {
+  const W = 560, H = 190, padX = 20, base = H - 24, top = 14;
+  const max = Math.max(...rows.flatMap(r => [r.revenue, r.expense]), 1);
+  const bw = (W - padX * 2) / rows.length;
+  const h = (v) => (v / max) * (base - top);
+  return `<svg viewBox="0 0 ${W} ${H}" class="chart-svg" role="img" aria-label="Boutique revenue and expenses by month">
+    <line x1="${padX}" y1="${base}" x2="${W - padX}" y2="${base}" stroke="var(--border)"/>
+    ${rows.map((r, i) => {
+      const x = padX + i * bw;
+      return `<rect x="${x + bw * 0.14}" y="${base - h(r.revenue)}" width="${bw * 0.34}" height="${h(r.revenue)}" fill="var(--leaf-green)" rx="2"/>
+              <rect x="${x + bw * 0.52}" y="${base - h(r.expense)}" width="${bw * 0.34}" height="${h(r.expense)}" fill="var(--leaf-red)" rx="2"/>
+              <text x="${x + bw / 2}" y="${H - 8}" text-anchor="middle">${monthLabel(r.month)}</text>`;
+    }).join("")}
+  </svg>
+  <div class="chart-key"><span><i style="background:var(--leaf-green)"></i>Revenue</span><span><i style="background:var(--leaf-red)"></i>Expenses</span></div>`;
+}
+
+function renderBoutiquePage(main) {
+  const series = lineFinancialsByMonth(state.transactions, "boutique").filter(m => m.revenue > 0 || m.expense > 0);
+  const unassigned = state.transactions.filter(t => t.business_line === "unclassified_fabric");
+
+  const fabricPrompt = unassigned.length === 0 ? "" : `
+    <div class="card" style="border-color:#f3d19e;background:#fffaf0;">
+      <h3>⚠️ ${unassigned.length} Fabric/Lining transaction${unassigned.length === 1 ? "" : "s"} (${inr(unassigned.reduce((s, t) => s + Math.abs(t.amount), 0))}) not counted yet</h3>
+      <p class="note" style="margin-top:-8px;">Until each one is assigned, Boutique margin below is overstated or understated.</p>
+      ${unassigned.map(t => `
+        <div class="confirm-row">
+          <div><strong>${esc(t.description) || "(no description)"}</strong>
+            <div class="meta">${esc(t.date)} · ${esc(t.account_source)} · ${inr(Math.abs(t.amount))}</div></div>
+          <div class="actions">
+            <button class="btn small" data-assign="${t.id}" data-line="boutique">Boutique</button>
+            <button class="btn small secondary" data-assign="${t.id}" data-line="uniform">Uniform</button>
+          </div>
+        </div>`).join("")}
+    </div>`;
+
+  const wireAssign = () => main.querySelectorAll("[data-assign]").forEach(btn =>
+    btn.addEventListener("click", () => updateRow("transactions", btn.dataset.assign, { business_line: btn.dataset.line })));
+
+  if (series.length === 0) {
+    main.innerHTML = `
+      <h2 class="page-title">Boutique</h2>
+      <p class="page-sub">Margin includes your 50% share of rent, salaries and other shared costs.</p>
+      ${fabricPrompt}
+      <div class="card"><div class="empty-state">No Boutique transactions yet. Upload a statement or add a manual entry.</div></div>`;
+    wireAssign();
+    return;
+  }
+
+  const months = series.map(m => m.month);
+  if (!months.includes(state.boutiqueMonth)) state.boutiqueMonth = months[months.length - 1];
+  const sel = state.boutiqueMonth;
+  const idx = months.indexOf(sel);
+  const cur = series[idx];
+  const prev = series[idx - 1];
+
+  // Break-even guide: average of up to 3 months ending at the selected month
+  const win = series.slice(Math.max(0, idx - 2), idx + 1);
+  const avgCost = win.reduce((s, m) => s + m.expense, 0) / win.length;
+  const avgRev = win.reduce((s, m) => s + m.revenue, 0) / win.length;
+  const gap = avgCost - avgRev;
+  const growthNeeded = avgRev > 0 ? (gap / avgRev) * 100 : null;
+
+  // Expense breakdown, this month vs last
+  const curBreak = boutiqueExpenseBreakdown(state.transactions, sel);
+  const prevBreak = prev ? boutiqueExpenseBreakdown(state.transactions, prev.month) : [];
+  const prevMap = new Map(prevBreak.map(r => [`${r.category}|${r.shared}`, r.amount]));
+  const curTotal = curBreak.reduce((s, r) => s + r.amount, 0);
+
+  const ledgerRows = state.transactions
+    .filter(t => t.business_line === "boutique" && !t.is_self_transfer && (t.date || "").slice(0, 7) === sel)
+    .sort((a, b) => new Date(b.date) - new Date(a.date));
+
+  const marginDelta = prev && cur.revenue > 0 && prev.revenue > 0 ? cur.marginPct - prev.marginPct : null;
+
+  main.innerHTML = `
+    <h2 class="page-title">Boutique</h2>
+    <p class="page-sub">Margin includes your 50% share of rent, salaries and other shared costs, same as the Dashboard.</p>
+    ${fabricPrompt}
+
+    <div class="filters">
+      <select id="b-month">${months.map(m => `<option value="${m}" ${m === sel ? "selected" : ""}>${monthLabel(m)}</option>`).join("")}</select>
+    </div>
+
+    <div class="stat-grid">
+      <div class="stat"><div class="stat-label">Revenue</div><div class="stat-value">${inr(cur.revenue)}</div>
+        ${prev ? `<div class="stat-sub">Last month ${inr(prev.revenue)}</div>` : ""}</div>
+      <div class="stat"><div class="stat-label">Expenses</div><div class="stat-value">${inr(cur.expense)}</div>
+        ${prev ? `<div class="stat-sub">Last month ${inr(prev.expense)}</div>` : ""}</div>
+      <div class="stat"><div class="stat-label">Profit</div><div class="stat-value ${cur.profit < 0 ? "neg" : ""}">${cur.profit < 0 ? "−" : ""}${inr(Math.abs(cur.profit))}</div></div>
+      <div class="stat"><div class="stat-label">Margin</div><div class="stat-value ${cur.revenue > 0 && cur.marginPct < 0 ? "neg" : ""}">${marginText(cur)}</div>
+        ${marginDelta !== null ? `<div class="stat-sub">${marginDelta >= 0 ? "+" : ""}${marginDelta.toFixed(1)} pts vs last month</div>` : ""}</div>
+    </div>
+
+    <div class="card">
+      <h3>Revenue vs expenses (last ${Math.min(series.length, 6)} months)</h3>
+      ${boutiqueChart(series.slice(-6))}
+    </div>
+
+    <div class="card">
+      <h3>Break-even guide</h3>
+      <p style="font-size:13.5px;margin:0 0 6px;">Based on the average of the last ${win.length} month${win.length === 1 ? "" : "s"} up to ${monthLabel(sel)}:
+        costs <strong>${inr(avgCost)}</strong>/month, revenue <strong>${inr(avgRev)}</strong>/month.</p>
+      <p style="font-size:13.5px;margin:0;">${gap > 0
+        ? `You need about <strong>${inr(avgCost)}</strong> in monthly sales to break even — <strong>${inr(gap)}</strong> more than now${growthNeeded !== null ? ` (+${growthNeeded.toFixed(0)}%)` : ""}.`
+        : `Sales cover costs with <strong>${inr(-gap)}</strong>/month to spare.`}</p>
+      <p class="note">Rough guide only: it treats all costs as fixed. Fabric rises with orders, so real break-even is somewhat higher.</p>
+    </div>
+
+    <div class="card">
+      <h3>Where the money goes · ${monthLabel(sel)}</h3>
+      ${curBreak.length === 0 ? `<div class="empty-state">No expenses this month.</div>` : `
+      <table>
+        <thead><tr><th>Category</th><th style="text-align:right;">This month</th><th style="text-align:right;">Last month</th><th style="text-align:right;">Change</th></tr></thead>
+        <tbody>
+          ${curBreak.map(r => {
+            const p = prevMap.get(`${r.category}|${r.shared}`) || 0;
+            const d = r.amount - p;
+            return `<tr>
+              <td>${esc(r.category)} ${r.shared ? '<span class="pill shared">50% shared</span>' : ""}</td>
+              <td style="text-align:right;">${inr(r.amount)}</td>
+              <td style="text-align:right;">${prev ? inr(p) : "—"}</td>
+              <td style="text-align:right;" class="${prev ? (d > 0 ? "amt-neg" : d < 0 ? "amt-pos" : "") : ""}">${prev ? (d >= 0 ? "+" : "−") + inr(Math.abs(d)) : "—"}</td>
+            </tr>`;
+          }).join("")}
+          <tr><td><strong>Total</strong></td><td style="text-align:right;"><strong>${inr(curTotal)}</strong></td><td></td><td></td></tr>
+        </tbody>
+      </table>`}
+    </div>
+
+    <div class="card">
+      <h3>Boutique transactions · ${monthLabel(sel)}</h3>
+      ${ledgerRows.length === 0 ? `<div class="empty-state">No direct Boutique transactions this month.</div>` : `
+      <table>
+        <thead><tr><th>Date</th><th>Account</th><th>Description</th><th>Remark</th><th>Category</th><th style="text-align:right;">Amount</th></tr></thead>
+        <tbody>${ledgerRows.map(t => `<tr>
+          <td>${esc(t.date)}</td><td>${esc(t.account_source)}</td><td>${esc(t.description) || "—"}</td>
+          <td>${esc(t.remark_tag) || "—"}</td><td>${esc(t.category) || "—"}</td>
+          <td style="text-align:right;" class="${t.amount >= 0 ? "amt-pos" : "amt-neg"}">${t.amount >= 0 ? "+" : "−"}${inr(Math.abs(t.amount))}</td>
+        </tr>`).join("")}</tbody>
+      </table>
+      <p class="note">Shared costs (rent, salaries etc.) are not listed here. They're in the breakdown above at 50%, and in full on the Ledger tab.</p>`}
+    </div>
+  `;
+
+  document.getElementById("b-month").addEventListener("change", (e) => { state.boutiqueMonth = e.target.value; render(); });
+  wireAssign();
+}
 // ================= DASHBOARD / BUSINESS HEALTH TREE =================
 const STATUS_LABEL = { green: "Healthy", yellow: "Watch", red: "Action needed", gray: "No data yet" };
 const STATUS_GLYPH = { green: "✓", yellow: "!", red: "✕", gray: "…" };
